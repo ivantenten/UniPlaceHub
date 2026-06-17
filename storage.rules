@@ -1,0 +1,55 @@
+rules_version = '2';
+
+// ─────────────────────────────────────────────────────────────────────────
+// Storage rules for resumes and other application documents.
+//
+// IMPORTANT PLATFORM LIMIT: Cloud Storage security rules can cross-reference
+// Firestore via firestore.get()/firestore.exists() ONLY for a project's
+// DEFAULT Firestore database. This project's Firestore runs on a named
+// database (see firestoreDatabaseId in firebase-applet-config.json), which
+// Storage rules cannot see at all - not with any path syntax. So the
+// institution-scoped "staff can view a student's file" check that
+// firestore.rules does for Firestore data is NOT possible to replicate here
+// the same way.
+//
+// The model below instead is: a student can only write into their own
+// folder, and any SIGNED-IN user can read a file if they have its exact
+// download URL. That URL is never exposed by Firestore queries outside the
+// owner's institution (firestore.rules already scopes who can read the
+// students/{uid} and applications/{id} docs that contain these URLs), and
+// Storage download URLs include a long random token, so this is "anyone
+// with the link" security - the same model Google Drive's "anyone with the
+// link" sharing uses. It is NOT institution-enforced at the Storage layer.
+//
+// If you need stricter enforcement later (e.g. truly blocking a faculty
+// member from a different college even if they somehow obtained a link),
+// the fix is to stop exposing raw Storage URLs to the client and instead
+// add a server endpoint (using the Admin SDK, which bypasses these rules
+// and CAN reach the named database) that checks institution membership via
+// Firestore and then streams the file or returns a short-lived signed URL.
+// ─────────────────────────────────────────────────────────────────────────
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() { return request.auth != null; }
+
+    // Resumes and any other document a student attaches to their profile
+    // or to a specific application. Path: student-files/{uid}/{timestamp-filename}
+    match /student-files/{uid}/{fileName} {
+      allow read: if signedIn();
+
+      // Only the student themself can upload into their own folder, and only
+      // small PDFs/images - mirrors the client-side check in lib/storage.ts.
+      allow write: if signedIn() && request.auth.uid == uid
+                   && request.resource.size < 8 * 1024 * 1024
+                   && request.resource.contentType.matches('application/pdf|image/.*');
+
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

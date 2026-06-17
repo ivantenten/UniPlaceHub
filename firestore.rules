@@ -1,0 +1,180 @@
+rules_version = '2';
+
+// ─────────────────────────────────────────────────────────────────────────
+// UniPlace Hub security rules.
+//
+// Every numbered comment below maps directly to an attack in security_spec.md
+// ("The Dirty Dozen"). Read that file alongside this one.
+//
+// Big design decision: account creation (the very first users/{uid} and
+// students/{uid} documents, and turning a StaffInvite/RosterEntry into a
+// real account) is done ONLY by the trusted server in /server using the
+// Firebase Admin SDK, which bypasses these rules entirely. The client is
+// never allowed to create or self-promote a users/{uid} doc. This closes
+// attack #1 (self-escalation) and #9 (creation shadow-props) at the root,
+// instead of trying to special-case every dangerous field in rules.
+// ─────────────────────────────────────────────────────────────────────────
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- identity helpers ----------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(uid())); }
+    function myProfile() { return get(/databases/$(database)/documents/users/$(uid())).data; }
+    function myRole() { return myProfile().role; }
+    function myInstitution() { return myProfile().institutionId; }
+
+    function isMasterAdmin() { return hasProfile() && myRole() == 'MASTER_ADMIN'; }
+    function isInstitutionAdmin() { return hasProfile() && myRole() == 'INSTITUTION_ADMIN'; }
+
+    // Faculty + every admin tier: owns SRS, cards, disciplinary state.
+    function isFacultyOrAbove() { return hasProfile() && myRole() in ['MASTER_ADMIN', 'INSTITUTION_ADMIN', 'FACULTY']; }
+    // Placement + every admin tier: owns drives & pipelines.
+    function isPlacementOrAbove() { return hasProfile() && myRole() in ['MASTER_ADMIN', 'INSTITUTION_ADMIN', 'PLACEMENT']; }
+    // Any paid seat at all - used for read-level visibility (rosters, directories).
+    function isStaff() { return hasProfile() && myRole() in ['MASTER_ADMIN', 'INSTITUTION_ADMIN', 'PLACEMENT', 'FACULTY']; }
+    function isStudent() { return hasProfile() && myRole() == 'STUDENT'; }
+
+    // #6 Cross-Tenant Overreach: every read/write of institution-owned data
+    // must pass through this. Master Admin is the only role that bypasses it.
+    function sameInstitution(targetInstitutionId) {
+      return isMasterAdmin() || myInstitution() == targetInstitutionId;
+    }
+
+    function onlyChanged(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // #11 Unverified Email Loophole
+    function verifiedEmail() { return request.auth.token.email_verified == true; }
+
+    // ================= USERS =================
+    match /users/{userId} {
+      allow get: if signedIn() && (uid() == userId || isStaff());
+      allow list: if false; // #12 PII Collection Scraping - never expose the full directory
+
+      // #1 Self-Escalation Attack: clients can never create or promote their own
+      // user doc. Only the server (Admin SDK, server/index.js claimRole) does this.
+      allow create: if false;
+
+      // A user may rename themselves / change their own avatar. Nothing else.
+      allow update: if signedIn() && uid() == userId && onlyChanged(['name', 'avatar']);
+
+      allow update: if isMasterAdmin();
+      allow update: if isInstitutionAdmin()
+                    && sameInstitution(resource.data.institutionId)
+                    && sameInstitution(request.resource.data.institutionId)
+                    && resource.data.role != 'MASTER_ADMIN'
+                    && request.resource.data.role != 'MASTER_ADMIN';
+
+      allow delete: if isMasterAdmin();
+    }
+
+    // ================= STUDENTS =================
+    match /students/{studentId} {
+      allow read: if signedIn() && (uid() == studentId || isMasterAdmin() || (isStaff() && myInstitution() == resource.data.institutionId));
+
+      // #1 / #9: bootstrap profile creation happens server-side only (roster claim).
+      allow create: if false;
+
+      // #3 Score Forgery / #10 Type Poisoning / #7 Array Bombing:
+      // a student may touch their own contact details, resume, and a capped
+      // self-reported skills list - never srsScore, cards, department, etc.
+      // - and only while they aren't banned.
+      allow update: if signedIn() && uid() == studentId
+                    && resource.data.isBanned == false
+                    && onlyChanged(['resumeUrl', 'resumeFileName', 'skills', 'phone', 'linkedinUrl', 'portfolioUrl'])
+                    && (!('skills' in request.resource.data) || request.resource.data.skills.size() <= 25);
+
+      // Faculty/Admins own SRS + cards, scoped to their own institution.
+      allow update: if isFacultyOrAbove() && sameInstitution(resource.data.institutionId)
+                    && request.resource.data.srsScore is number
+                    && request.resource.data.srsScore >= 0 && request.resource.data.srsScore <= 100
+                    && request.resource.data.yellowCards is number && request.resource.data.yellowCards >= 0
+                    && request.resource.data.redCards is number && request.resource.data.redCards >= 0;
+
+      allow delete: if isMasterAdmin() || (isInstitutionAdmin() && sameInstitution(resource.data.institutionId));
+    }
+
+    // ================= JOBS (placement drives) =================
+    match /jobs/{jobId} {
+      // institutionId == null is a Master-Admin-posted, multi-institution drive: visible to all.
+      allow read: if signedIn() && (resource.data.institutionId == null || isMasterAdmin() || myInstitution() == resource.data.institutionId);
+
+      // #4 Drive Sabotage (create half) + #8 Chronal Spoofing: only curators, stamped
+      // as themselves with a real server timestamp, never on behalf of another institution.
+      allow create: if isPlacementOrAbove()
+                    && request.resource.data.postedBy == uid()
+                    && request.resource.data.createdAt == request.time
+                    && (isMasterAdmin() || request.resource.data.institutionId == myInstitution());
+
+      // #4 Drive Sabotage (edit/delete half)
+      allow update, delete: if isPlacementOrAbove() && sameInstitution(resource.data.institutionId);
+    }
+
+    // ================= APPLICATIONS =================
+    // Stored as a top-level collection (jobId, studentId, institutionId) rather
+    // than jobs/{jobId}/applications/{id} - see firebase-blueprint.json note.
+    match /applications/{applicationId} {
+      allow read: if signedIn() && (resource.data.studentId == uid() || (isStaff() && sameInstitution(resource.data.institutionId)));
+
+      // #2 Impersonated Application + #3 (eligibility) + #8 Chronal Spoofing + #11
+      allow create: if isStudent() && verifiedEmail()
+                    && request.resource.data.studentId == uid()
+                    && request.resource.data.status == 'Applied'
+                    && request.resource.data.appliedAt == request.time
+                    && request.resource.data.institutionId == get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.institutionId
+                    && get(/databases/$(database)/documents/students/$(uid())).data.srsScore >= get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.requirements.minSrs;
+
+      // A student may attach their tailored resume to their OWN application - nothing else.
+      // #5 Unauthorized Pipeline Move is closed by NOT including 'status' here.
+      allow update: if isStudent() && resource.data.studentId == uid() && onlyChanged(['resumeUrl']);
+
+      // Staff move candidates through the pipeline / leave feedback within their institution.
+      allow update: if isStaff() && sameInstitution(resource.data.institutionId);
+
+      allow delete: if isMasterAdmin() || (isInstitutionAdmin() && sameInstitution(resource.data.institutionId));
+    }
+
+    // ================= NOTICES =================
+    match /notices/{noticeId} {
+      allow read: if signedIn() && (resource.data.institutionId == null || isMasterAdmin() || myInstitution() == resource.data.institutionId);
+      allow create: if isStaff()
+                    && request.resource.data.postedBy == uid()
+                    && request.resource.data.createdAt == request.time
+                    && (isMasterAdmin() || request.resource.data.institutionId == myInstitution());
+      allow update, delete: if isMasterAdmin() || (isStaff() && sameInstitution(resource.data.institutionId));
+    }
+
+    // ================= INSTITUTIONS (tenants) =================
+    match /institutions/{institutionId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isMasterAdmin();
+    }
+
+    // ================= STAFF INVITES =================
+    // Pre-authorizes a colleague's email for a role. Claiming (turning this into
+    // a real users/{uid} doc) happens server-side only - see server/index.js.
+    match /invites/{inviteId} {
+      allow read: if isStaff() && sameInstitution(resource.data.institutionId);
+      allow create: if (isInstitutionAdmin() && request.resource.data.institutionId == myInstitution() && request.resource.data.role in ['PLACEMENT', 'FACULTY'])
+                    || (isMasterAdmin() && request.resource.data.role in ['INSTITUTION_ADMIN', 'PLACEMENT', 'FACULTY']);
+      allow update: if false; // server flips pending -> claimed via Admin SDK
+      allow delete: if isMasterAdmin() || (isInstitutionAdmin() && sameInstitution(resource.data.institutionId));
+    }
+
+    // ================= STUDENT ROSTER (CSV import) =================
+    match /roster/{rosterId} {
+      allow read: if isStaff() && sameInstitution(resource.data.institutionId);
+      allow create: if isFacultyOrAbove() && request.resource.data.institutionId == myInstitution();
+      allow update: if false; // server claims roster rows via Admin SDK on first login
+      allow delete: if isMasterAdmin() || (isFacultyOrAbove() && sameInstitution(resource.data.institutionId));
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

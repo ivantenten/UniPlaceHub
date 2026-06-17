@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Base user identity and role definition",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["MASTER_ADMIN", "INSTITUTION_ADMIN", "PLACEMENT", "FACULTY", "STUDENT"] },
+        "institutionId": { "type": "string" }
+      },
+      "required": ["name", "email", "role"]
+    },
+    "StudentData": {
+      "title": "StudentData",
+      "description": "Academic records and SRS scores for students",
+      "type": "object",
+      "properties": {
+        "rollNumber": { "type": "string" },
+        "department": { "type": "string" },
+        "scores": {
+          "type": "object",
+          "properties": {
+            "technical": { "type": "number" },
+            "communication": { "type": "number" },
+            "behavioral": { "type": "number" },
+            "certifications": { "type": "number" }
+          }
+        },
+        "srsScore": { "type": "number" },
+        "yellowCards": { "type": "number" },
+        "redCards": { "type": "number" },
+        "isBanned": { "type": "boolean" },
+        "skills": { "type": "array" }
+      },
+      "required": ["rollNumber", "department", "scores", "srsScore", "yellowCards", "redCards", "isBanned"]
+    },
+    "Job": {
+      "title": "Job",
+      "description": "Placement drive or exhibition",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "company": { "type": "string" },
+        "description": { "type": "string" },
+        "requirements": {
+          "type": "object",
+          "properties": {
+            "minSrs": { "type": "number" },
+            "departments": { "type": "array" },
+            "skills": { "type": "array" }
+          }
+        },
+        "postedBy": { "type": "string" },
+        "postedByName": { "type": "string" },
+        "authorRole": { "type": "string" },
+        "createdAt": { "type": "number", "description": "Timestamp" },
+        "customSteps": { "type": "array" },
+        "status": { "type": "string", "enum": ["OPEN", "CLOSED"] },
+        "institutionId": { "type": "string" }
+      },
+      "required": ["title", "company", "description", "requirements", "postedBy", "createdAt", "customSteps", "status"]
+    },
+    "Application": {
+      "title": "Application",
+      "description": "Student job application",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string" },
+        "studentId": { "type": "string" },
+        "institutionId": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "appliedAt": { "type": "number" },
+        "atsMatchPercentage": { "type": "number" },
+        "atsMatchReason": { "type": "string" },
+        "atsMatchSkills": { "type": "array" },
+        "atsMissingSkills": { "type": "array" },
+        "feedback": { "type": "string" }
+      },
+      "required": ["jobId", "studentId", "status", "appliedAt"]
+    },
+    "Institution": {
+      "title": "Institution",
+      "description": "An onboarded college/tenant",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "domain": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["name", "createdAt", "createdBy"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Pre-authorizes an email to become INSTITUTION_ADMIN/PLACEMENT/FACULTY on next sign-in. Claimed server-side only.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["INSTITUTION_ADMIN", "PLACEMENT", "FACULTY"] },
+        "institutionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "claimed"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["email", "role", "institutionId", "status"]
+    },
+    "RosterEntry": {
+      "title": "RosterEntry",
+      "description": "One CSV-imported student row, claimed into a real students/{uid} doc server-side on first sign-in.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "rollNumber": { "type": "string" },
+        "name": { "type": "string" },
+        "department": { "type": "string" },
+        "institutionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "claimed"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["email", "rollNumber", "institutionId", "status"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Global user directory containing roles and basic profile information. Created only by the trusted server (server/index.js), never directly by the client."
+    },
+    "students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentData" },
+      "description": "Student academic profiles managed by faculties. Created only by the trusted server, from a claimed roster row."
+    },
+    "jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/Job" },
+      "description": "Placement drives created by PLACEMENT or MASTER_ADMIN roles. institutionId is null for multi-institution (Master Admin) drives."
+    },
+    "applications/{applicationId}": {
+      "schema": { "$ref": "#/entities/Application" },
+      "description": "Top-level collection (not a jobs/{jobId} subcollection) so a single query can list every application for an institution or a student."
+    },
+    "notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Notice board posts. institutionId is null for Master-Admin-posted global announcements."
+    },
+    "institutions/{institutionId}": {
+      "schema": { "$ref": "#/entities/Institution" },
+      "description": "Onboarded colleges/tenants. Created only by MASTER_ADMIN."
+    },
+    "invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Pending staff invites. Claimed (pending -> claimed, plus the real users/{uid} doc) only by the trusted server."
+    },
+    "roster/{rosterId}": {
+      "schema": { "$ref": "#/entities/RosterEntry" },
+      "description": "CSV-imported student rows awaiting first sign-in. Claimed only by the trusted server."
+    }
+  }
+}
